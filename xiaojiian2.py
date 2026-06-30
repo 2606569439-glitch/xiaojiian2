@@ -48,7 +48,7 @@ script = re.sub(r'\s+', '', script)
 print(f"WPS文案: {len(script)} 字符")
 
 # 去标点版本(给 Qwen3)
-script_nopunct = re.sub(r'[，。！？、；：""''（）《》…—\s%%\-]', '', script)
+script_nopunct = re.sub(r'[，。！？、；：""''（）《》…—\s%\-]', '', script)
 with open(f"{DIR}/script_ref.txt", 'w') as f:
     f.write(script_nopunct)
 
@@ -200,13 +200,13 @@ print("\n=== Step 5: 构建保留区间 ===")
 all_cuts = []
 for tag, t_s, t_e, info in cut_intervals:
     if t_e - t_s > 0.25:
-        all_cuts.append((max(0, t_s - 0.1), min(sc[-1]['end'], t_e + 0.1)))
+        all_cuts.append((max(0, t_s - 0.15), min(sc[-1]['end'], t_e + 0.15)))
 
 all_cuts.sort()
 
 merged_cuts = []
 for cs, ce in all_cuts:
-    if merged_cuts and cs - merged_cuts[-1][1] < 2.0:
+    if merged_cuts and cs - merged_cuts[-1][1] < 1.0:
         merged_cuts[-1] = (merged_cuts[-1][0], max(merged_cuts[-1][1], ce))
     else:
         merged_cuts.append((cs, ce))
@@ -239,6 +239,55 @@ for cs, ce in merged_cuts:
     cut_sv_chars = [c for c in sv_expanded if c['start'] >= cs-0.1 and c['end'] <= ce+0.1]
     cut_text = ''.join(c['char'] for c in cut_sv_chars)
     print(f"  [{cs:.1f}s-{ce:.1f}s] ({ce-cs:.1f}s) \"{cut_text[:80]}\"")
+
+# ============================================================
+# Step 5b: 闭环校验 — 确保WPS每个字都在保留区间内
+# ============================================================
+print("\n=== Step 5b: 闭环校验 ===")
+
+missed = 0
+recovered = 0
+edge_missed = 0
+for i, c in enumerate(sc):
+    t = c['start']
+    in_segment = any(s - 0.05 <= t <= e + 0.05 for s, e in segments)
+    if not in_segment:
+        missed += 1
+        # 只恢复靠近段边界的遗漏字 (切边精度问题)
+        # 深入裁切区内部的字 → Qwen3可能对齐到了错误take → 不恢复
+        nearest_dist = min(
+            min(abs(t - s), abs(t - e)) for s, e in segments
+        ) if segments else 999
+        if nearest_dist < 1.5:
+            segments.append((t - 0.08, c['end'] + 0.08))
+            recovered += 1
+        else:
+            edge_missed += 1
+
+# 重排 + 合并相邻段
+segments.sort()
+merged_segs = []
+for s, e in segments:
+    if merged_segs and s - merged_segs[-1][1] < 1.0:
+        merged_segs[-1] = (merged_segs[-1][0], max(merged_segs[-1][1], e))
+    else:
+        merged_segs.append((max(0, s), e))
+# 短段合并到前段 (内容不丢)
+final_segs = []
+for s, e in merged_segs:
+    if final_segs and (e - s < 0.8 or s - final_segs[-1][1] < 1.0):
+        final_segs[-1] = (final_segs[-1][0], max(final_segs[-1][1], e))
+    else:
+        final_segs.append((max(0, s), e))
+segments = final_segs
+
+if missed > 0:
+    print(f"校验: WPS字遗漏 {missed} 个 → 恢复 {recovered} 个, 跳过(深入裁切区) {edge_missed} 个")
+    print(f"修正后: {len(segments)} 段")
+    for i, (s, e) in enumerate(segments):
+        print(f"  [{i}] {s:.1f}s-{e:.1f}s ({e-s:.1f}s)")
+else:
+    print("校验: WPS文案所有字均已保留 ✓")
 
 # ============================================================
 # Step 6: 字幕 → 来自 WPS 文案（有标点）
