@@ -2,53 +2,87 @@
 小剪2 — WPS文案驱动的视频自动剪辑工具
 
 核心方法: 双重对比
-  1. WPS 文案 (标准答案) → Qwen3 强制对齐到音频 → 得到脚本字的时间戳
+  1. 文案 (标准答案) → Qwen3 强制对齐到音频 → 得到脚本字的时间戳
   2. SenseVoice 转录 (实际说的话) → Qwen3 强制对齐到同一音频 → 得到转录字的时间戳
-  3. difflib 对比两边文字 → SenseVoice有但WPS没有的 = 多余内容 → 裁切
+  3. difflib 对比两边文字 → SenseVoice有但文案没有的 = 多余内容 → 裁切
   4. 字间空隙 >1.5s → 静音裁切
-  5. 保留区间 + WPS文案字幕 → FFmpeg 渲染
+  5. 保留区间 + 文案字幕 → FFmpeg 渲染
+
+用法:
+  python3 xiaojiian2.py --video <视频> --script <文案.docx/.wps> [--out <输出>] [--dir <工作目录>]
 
 依赖:
-  - Python: json, re, subprocess, sys, os, olefile, difflib
-  - Qwen3-ForcedAligner-0.6B (qwen_asr) — 需要单独的 venv (小剪/.venv)
+  - Python: json, re, subprocess, sys, os, olefile, python-docx, difflib
+  - Qwen3-ForcedAligner-0.6B (qwen_asr) — 需要单独的 venv
   - FFmpeg + ffprobe
   - SenseVoice Small (用于初始转录, 离线步骤)
 """
-import json, re, subprocess, sys, os, olefile
+import json, re, subprocess, sys, os, argparse
 from difflib import SequenceMatcher
 
-VIDEO = "/home/共享文件夹/视频生产相关/原始视频/锂电池进电梯，物业怎么管？.mp4"
-OUT = "/home/共享文件夹/视频生产相关/原始视频/锂电池进电梯_OpenMontage_v9.mp4"
-DIR = "/tmp/om_sensevoice"
+# 默认路径（无参数时使用）
+DEF_VIDEO = "/home/共享文件夹/视频生产相关/原始视频/锂电池进电梯，物业怎么管？.mp4"
+DEF_SCRIPT = '/home/共享文件夹/视频生产相关/原始视频/20260629锂电池进电梯，物业怎么管？.wps'
+DEF_OUT = "/home/共享文件夹/视频生产相关/原始视频/锂电池进电梯_OpenMontage_v9.mp4"
+DEF_DIR = "/tmp/om_sensevoice"
+
+args = argparse.ArgumentParser(description='小剪2 — 文案驱动的视频自动剪辑')
+args.add_argument('--video', default=DEF_VIDEO)
+args.add_argument('--script', default=DEF_SCRIPT)
+args.add_argument('--out', default=DEF_OUT)
+args.add_argument('--dir', default=DEF_DIR)
+args = args.parse_args()
+
+VIDEO = args.video
+SCRIPT_FILE = args.script
+OUT = args.out
+DIR = args.dir
 XIAOJIAN = "/home/共享文件夹/视频生产相关/小剪/.venv/bin/python3"
 
+os.makedirs(DIR, exist_ok=True)
+
 # ============================================================
-# Step 1: 提取并清理 WPS 文案
+# Step 1: 提取并清理文案 (.wps 或 .docx)
 # ============================================================
-print("=== Step 1: WPS 文案 ===")
-wps_file = '/home/共享文件夹/视频生产相关/原始视频/20260629锂电池进电梯，物业怎么管？.wps'
-ole = olefile.OleFileIO(wps_file)
-data = ole.openstream('WordDocument').read()
-text = data.decode('utf-16-le', errors='ignore')
+print("=== Step 1: 文案 ===")
+
+if SCRIPT_FILE.endswith('.wps'):
+    import olefile
+    ole = olefile.OleFileIO(SCRIPT_FILE)
+    data = ole.openstream('WordDocument').read()
+    text = data.decode('utf-16-le', errors='ignore')
+elif SCRIPT_FILE.endswith('.docx'):
+    from docx import Document
+    doc = Document(SCRIPT_FILE)
+    text = '\n'.join(p.text for p in doc.paragraphs)
+else:
+    # Assume plain text
+    with open(SCRIPT_FILE) as f:
+        text = f.read()
 
 clean = []
 for c in text:
     if '一' <= c <= '鿿' or c in '，。！？、；：""''（）《》…— \n\r\t0123456789%':
         clean.append(c)
 script = ''.join(clean)
-start_pos = script.find('锂电池进电梯')
-if start_pos > 0:
-    script = script[start_pos:]
-for end_marker in ['聊聊。', '聊聊', '评论区聊聊', '怎么看']:
+
+# 找到真正的开头 — 第一个有意义字符（只跳过明显的前导垃圾）
+for keyword in ['培训管家', '锂电池进电梯']:
+    start_pos = script.find(keyword)
+    if 0 < start_pos < 50:
+        script = script[start_pos:]
+        break
+
+for end_marker in ['聊聊。', '聊聊', '评论区聊聊', '怎么看', '聊聊哈']:
     idx = script.rfind(end_marker)
     if idx > 0:
         script = script[:idx + len(end_marker)]
         break
 script = re.sub(r'\s+', '', script)
-print(f"WPS文案: {len(script)} 字符")
+print(f"文案: {len(script)} 字符")
 
 # 去标点版本(给 Qwen3)
-script_nopunct = re.sub(r'[，。！？、；：""''（）《》…—\s%\-]', '', script)
+script_nopunct = re.sub('[，。！？、；：“”‘’（）《》…—\\s%]', '', script)
 with open(f"{DIR}/script_ref.txt", 'w') as f:
     f.write(script_nopunct)
 
@@ -100,6 +134,7 @@ print(f"SV展开文本: {len(sv_text)} 字 ({len(sv_expanded)} 条目)")
 
 matcher = SequenceMatcher(None, sc_text, sv_text)
 match_blocks = matcher.get_matching_blocks()
+opcodes = matcher.get_opcodes()
 MIN_MATCH = 4
 match_blocks = [m for m in match_blocks if m.size >= MIN_MATCH]
 
@@ -111,119 +146,106 @@ for m in match_blocks[:5]:
           f"\"{wps_slice[:20]}\" ↔ \"{sv_slice[:20]}\"")
 
 # ============================================================
-# Step 4: 基于匹配块构建保留/裁切区间
+# Step 4: 基于WPS对齐质量构建保留区间
+# 核心原理: WPS字对齐密度正常(>2.5字/秒) → Qwen3有信心 → 讲者在念稿 → 保留
+#           密度偏低(<2.0字/秒) → Qwen3在勉强拉伸对齐 → 讲者卡壳/跑题 → 裁切
 # ============================================================
-print("\n=== Step 4: 构建区间 ===")
+print("\n=== Step 4: 对齐质量分析 ===")
 
-opcodes = matcher.get_opcodes()
-keep_intervals = []
-cut_intervals = []
+WINDOW = 15        # 滑动窗口字数
+MIN_DENSITY = 2.0  # 最低正常密度 (字/秒)
 
-for tag, i1, i2, j1, j2 in opcodes:
-    if tag == 'equal':
-        if i2 > i1:
-            t_s = sc[i1]['start']
-            t_e = sc[i2-1]['end']
-            keep_intervals.append(('equal', t_s, t_e, f'WPS[{i1}:{i2}]'))
-
-    elif tag == 'delete':
-        # WPS有，SV无 → 保留
-        if i2 > i1:
-            t_s = sc[i1]['start']
-            t_e = sc[i2-1]['end']
-            keep_intervals.append(('delete', t_s, t_e, f'WPS-only[{i1}:{i2}]'))
-
-    elif tag == 'insert':
-        # SV有，WPS无 → 裁切 (>=4字, >0.4s)
-        if j2 > j1 and j2 - j1 >= 4:
-            t_s = sv_expanded[j1]['start']
-            t_e = sv_expanded[j2-1]['end']
-            if t_e - t_s > 0.4:
-                cut_text = sv_text[j1:j2]
-                cut_intervals.append(('insert', t_s, t_e, f'SV-extra[{j1}:{j2}] "{cut_text[:30]}"'))
-
-    elif tag == 'replace':
-        # 两边都有但不同 → 保留
-        if i2 > i1:
-            t_s = sc[i1]['start']
-            t_e = sc[i2-1]['end']
-            keep_intervals.append(('replace', t_s, t_e, f'WPS[{i1}:{i2}]'))
-
-keep_intervals.sort(key=lambda x: x[1])
-
-merged_keep = []
-for tag, t_s, t_e, info in keep_intervals:
-    if merged_keep and t_s - merged_keep[-1][1] < 0.5:
-        merged_keep[-1] = (merged_keep[-1][0], max(merged_keep[-1][1], t_e))
+n = len(sc)
+density = []
+for i in range(n):
+    half = WINDOW // 2
+    w_s = max(0, i - half)
+    w_e = min(n, i + half + 1)
+    span = sc[w_e-1]['end'] - sc[w_s]['start']
+    if span > 0:
+        density.append((w_e - w_s) / span)
     else:
-        merged_keep.append((t_s, t_e))
+        density.append(0)
 
-tag_counts = {}
-for tag, i1, i2, j1, j2 in opcodes:
-    tag_counts[tag] = tag_counts.get(tag, 0) + 1
-print(f"Opcodes: {tag_counts}")
+bad = [d < MIN_DENSITY for d in density]
 
-print(f"\n裁切 (SV独有): {len(cut_intervals)} 处")
-for tag, t_s, t_e, info in cut_intervals:
-    if t_e - t_s > 0.2:
-        print(f"  [{t_s:.1f}s-{t_e:.1f}s] ({t_e-t_s:.1f}s) {info[:80]}")
+# 输出密度统计
+bad_count = sum(bad)
+print(f"WPS对齐: {n}字, 低质量(<{MIN_DENSITY}字/秒): {bad_count}字 ({100*bad_count/n:.1f}%)")
 
 # ============================================================
-# Step 4b: 静音检测 — WPS对齐字间空隙 >1.5s
+# Step 4b: SV自重复检测 — 用insert块验证嘴瓢
 # ============================================================
-print("\n=== Step 4b: 静音检测 ===")
+MIN_REPEAT = 6
+MAX_GAP_S = 30
 
-MIN_SILENCE = 1.5
-PAD = 0.3
+repeat_count = 0
+used_sv = set()
+for i in range(len(sv_text) - MIN_REPEAT):
+    if i in used_sv:
+        continue
+    t1 = sv_expanded[i]['start']
+    best_j, best_len = -1, 0
 
-for i in range(1, len(sc)):
-    gap = sc[i]['start'] - sc[i-1]['end']
-    if gap > MIN_SILENCE:
-        cs = sc[i-1]['end'] + PAD
-        ce = sc[i]['start'] - PAD
-        if ce - cs > 0.3:
-            ctx_before = sc_text[max(0,i-5):i]
-            ctx_after = sc_text[i:min(len(sc_text),i+5)]
-            cut_intervals.append(('silence', cs, ce, f'静音{gap:.1f}s "{ctx_before}|{ctx_after}"'))
+    for j in range(i + MIN_REPEAT, len(sv_text)):
+        t2 = sv_expanded[j]['start']
+        if t2 - t1 > MAX_GAP_S:
+            break
+        ml = 0
+        while (i + ml < len(sv_text) and j + ml < len(sv_text)
+               and sv_text[i + ml] == sv_text[j + ml]):
+            ml += 1
+        if ml > best_len:
+            best_len = ml
+            best_j = j
 
-silence_count = sum(1 for t, _, _, _ in cut_intervals if t == 'silence')
-print(f"静音裁切: {silence_count} 处")
-for tag, t_s, t_e, info in cut_intervals:
-    if tag == 'silence':
-        print(f"  [{t_s:.1f}s-{t_e:.1f}s] ({t_e-t_s:.1f}s) {info}")
+    if best_len >= MIN_REPEAT:
+        # 验证: 第一遍必须与difflib insert块重叠 (SV有WPS没有)
+        cut_s = sv_expanded[i]['start']
+        cut_e = sv_expanded[best_j]['start']
+        has_overlap = False
+        for tag, i1, i2, j1, j2 in opcodes:
+            if tag == 'insert' and j2 - j1 >= 4:
+                ins_s = sv_expanded[j1]['start']
+                ins_e = sv_expanded[j2-1]['end']
+                if cut_s - 0.5 <= ins_e and cut_e + 0.5 >= ins_s:
+                    has_overlap = True
+                    break
+        if has_overlap:
+            for w_i, c in enumerate(sc):
+                if cut_s - 0.3 <= c['start'] <= cut_e + 0.3:
+                    if not bad[w_i]:
+                        bad[w_i] = True
+            repeat_count += 1
+            for k in range(i, best_j):
+                used_sv.add(k)
 
-# ============================================================
-# Step 5: 构建最终保留区间 (segments)
-# ============================================================
-print("\n=== Step 5: 构建保留区间 ===")
+print(f"SV自重复: {repeat_count} 处 (insert块验证)")
 
-all_cuts = []
-for tag, t_s, t_e, info in cut_intervals:
-    if t_e - t_s > 0.25:
-        all_cuts.append((max(0, t_s - 0.15), min(sc[-1]['end'], t_e + 0.15)))
+# 构建保留段: 连续高质量字序列
+raw_segs = []
+i = 0
+while i < n:
+    if bad[i]:
+        i += 1
+        continue
+    seg_start = i
+    while i < n and not bad[i]:
+        if i + 1 < n and sc[i+1]['start'] - sc[i]['end'] > 1.5:
+            i += 1
+            break
+        i += 1
+    seg_end = i
+    t_s = sc[seg_start]['start']
+    t_e = sc[seg_end-1]['end'] if seg_end > seg_start else t_s
+    raw_segs.append((t_s, t_e))
 
-all_cuts.sort()
-
-merged_cuts = []
-for cs, ce in all_cuts:
-    if merged_cuts and cs - merged_cuts[-1][1] < 1.0:
-        merged_cuts[-1] = (merged_cuts[-1][0], max(merged_cuts[-1][1], ce))
-    else:
-        merged_cuts.append((cs, ce))
-
-raw_segments = []
-prev = 0.0
-for cs, ce in merged_cuts:
-    if cs > prev + 0.3:
-        raw_segments.append((prev, cs))
-    prev = ce
-if sc[-1]['end'] > prev + 0.3:
-    raw_segments.append((prev, sc[-1]['end'] + 0.5))
-
+# 合并: 间隙<2.5s合并
+raw_segs.sort()
 segments = []
-for s, e in raw_segments:
-    if segments and e - s < 2.0:
-        segments[-1] = (segments[-1][0], e)
+for s, e in raw_segs:
+    if segments and s - segments[-1][1] < 2.5:
+        segments[-1] = (segments[-1][0], max(segments[-1][1], e))
     else:
         segments.append((s, e))
 
@@ -234,60 +256,45 @@ print(f"段数: {len(segments)}")
 for i, (s, e) in enumerate(segments):
     print(f"  [{i}] {s:.1f}s-{e:.1f}s ({e-s:.1f}s)")
 
-print(f"\n裁切: {len(merged_cuts)} 处")
-for cs, ce in merged_cuts:
-    cut_sv_chars = [c for c in sv_expanded if c['start'] >= cs-0.1 and c['end'] <= ce+0.1]
-    cut_text = ''.join(c['char'] for c in cut_sv_chars)
-    print(f"  [{cs:.1f}s-{ce:.1f}s] ({ce-cs:.1f}s) \"{cut_text[:80]}\"")
+# 裁切区间
+print(f"\n裁切区间:")
+for i in range(len(segments) - 1):
+    gap_s = segments[i][1]
+    gap_e = segments[i+1][0]
+    if gap_e - gap_s > 0.3:
+        cut_sv = [c for c in sv_expanded if gap_s <= c['start'] <= gap_e]
+        cut_text = ''.join(c['char'] for c in cut_sv)[:80]
+        print(f"  [{gap_s:.1f}s-{gap_e:.1f}s] ({gap_e-gap_s:.1f}s) \"{cut_text}\"")
 
-# ============================================================
-# Step 5b: 闭环校验 — 确保WPS每个字都在保留区间内
-# ============================================================
-print("\n=== Step 5b: 闭环校验 ===")
-
-missed = 0
-recovered = 0
-edge_missed = 0
-for i, c in enumerate(sc):
-    t = c['start']
-    in_segment = any(s - 0.05 <= t <= e + 0.05 for s, e in segments)
-    if not in_segment:
-        missed += 1
-        # 只恢复靠近段边界的遗漏字 (切边精度问题)
-        # 深入裁切区内部的字 → Qwen3可能对齐到了错误take → 不恢复
-        nearest_dist = min(
-            min(abs(t - s), abs(t - e)) for s, e in segments
-        ) if segments else 999
-        if nearest_dist < 1.5:
-            segments.append((t - 0.08, c['end'] + 0.08))
-            recovered += 1
-        else:
-            edge_missed += 1
-
-# 重排 + 合并相邻段
-segments.sort()
-merged_segs = []
-for s, e in segments:
-    if merged_segs and s - merged_segs[-1][1] < 1.0:
-        merged_segs[-1] = (merged_segs[-1][0], max(merged_segs[-1][1], e))
-    else:
-        merged_segs.append((max(0, s), e))
-# 短段合并到前段 (内容不丢)
-final_segs = []
-for s, e in merged_segs:
-    if final_segs and (e - s < 0.8 or s - final_segs[-1][1] < 1.0):
-        final_segs[-1] = (final_segs[-1][0], max(final_segs[-1][1], e))
-    else:
-        final_segs.append((max(0, s), e))
-segments = final_segs
-
+# 闭环校验
+missed = sum(1 for c in sc if not any(s-0.05 <= c['start'] <= e+0.05 for s,e in segments))
 if missed > 0:
-    print(f"校验: WPS字遗漏 {missed} 个 → 恢复 {recovered} 个, 跳过(深入裁切区) {edge_missed} 个")
-    print(f"修正后: {len(segments)} 段")
-    for i, (s, e) in enumerate(segments):
-        print(f"  [{i}] {s:.1f}s-{e:.1f}s ({e-s:.1f}s)")
+    # 把遗漏字合并到最近段
+    for c in sc:
+        t = c['start']
+        if not any(s-0.05 <= t <= e+0.05 for s, e in segments):
+            best_d = 999
+            best_idx = -1
+            for idx, (s, e) in enumerate(segments):
+                d = min(abs(t-s), abs(t-e))
+                if d < best_d:
+                    best_d = d
+                    best_idx = idx
+            if best_idx >= 0:
+                s, e = segments[best_idx]
+                segments[best_idx] = (min(s, t-0.08), max(e, c['end']+0.08))
+    # 重合并
+    segments.sort()
+    merged = []
+    for s, e in segments:
+        if merged and s - merged[-1][1] < 2.5:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    segments = merged
+    print(f"\n闭环校验: {missed}字遗漏 → 已合并到最近段")
 else:
-    print("校验: WPS文案所有字均已保留 ✓")
+    print(f"\n闭环校验: 所有WPS字均在保留段内 ✓")
 
 # ============================================================
 # Step 6: 字幕 → 来自 WPS 文案（有标点）
@@ -462,8 +469,8 @@ else:
     sys.exit(1)
 
 print(f"\n=== 小剪2 完成 ===")
-print(f"方法: 双重对比 — WPS脚本 vs SenseVoice转录 → difflib → SV独有=裁切")
-print(f"静音检测: {MIN_SILENCE}s 阈值, 保留 {PAD}s 过渡")
+print(f"方法: WPS对齐质量 — 局部密度<{MIN_DENSITY}字/秒 → 裁切")
+print(f"窗口: {WINDOW}字, 低质量: {bad_count}/{n}字")
 print(f"原片: {orig_dur:.1f}s → 成片: {t_off:.1f}s (裁切 {(1-t_off/orig_dur)*100:.1f}%)")
 print(f"段数: {len(segments)}, 字幕行: {len(ass_events)}")
 print(f"输出: {OUT}")
