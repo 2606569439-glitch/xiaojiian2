@@ -6,6 +6,14 @@
 
 **核心管线**：FunASR（ASR转录）→ Qwen3（文稿强制对齐）→ difflib（编号绑定）→ FFmpeg（渲染合成）
 
+**版本**：v8（2026-07-01）
+
+**GitHub**：[github.com/2606569439-glitch/xiaojiian2](https://github.com/2606569439-glitch/xiaojiian2)
+
+```bash
+git clone https://github.com/2606569439-glitch/xiaojiian2.git
+```
+
 ---
 
 ## 系统要求
